@@ -1,0 +1,736 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>文字泡泡</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      touch-action: none;
+      overscroll-behavior: none;
+      font-family: "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: #f7f7f7;
+    }
+
+    /* 照片由原生 img 渲染，避免 Canvas 缩放造成的糊边；画布在中间区域透明叠在上面画泡泡 */
+    #photo-slot {
+      display: none;
+      position: fixed;
+      left: 0;
+      top: 0;
+      pointer-events: none;
+      z-index: 0;
+      border-radius: 0;
+      overflow: hidden;
+      box-sizing: border-box;
+      background: #f7f7f7;
+    }
+
+    #photo-slot img {
+      width: 100%;
+      height: 100%;
+      display: block;
+      object-fit: contain;
+      object-position: center center;
+      image-rendering: auto;
+    }
+
+    canvas {
+      position: fixed !important;
+      left: 0 !important;
+      top: 0 !important;
+      z-index: 1;
+    }
+  </style>
+</head>
+<body>
+  <div id="photo-slot" aria-hidden="true">
+    <img id="spawn-photo" alt="">
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/p5@1.9.4/lib/p5.min.js"></script>
+  <script>
+    const bubbles = [];
+    const foamParticles = [];
+
+    let customFont = null;
+    /** 用户上传字体的 blob URL（仅用于 revoke） */
+    let fontObjectUrl = null;
+    const MAX_BUBBLES = 300;
+    /** 越小按住吹出越密（毫秒） */
+    const HOLD_EMIT_INTERVAL = 42;
+    const SPAWN_RATIO_W = 530;
+    const SPAWN_RATIO_H = 750;
+    const REGION_MARGIN = 0;
+    const DEFAULT_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    const DEFAULT_SIZE_MAX = 82;
+    /** 上限避免超高 DPR 设备拖慢帧率；本地相册大图主要靠解码分辨率保证清晰 */
+    const MAX_PIXEL_DENSITY = 3;
+    const MAX_FOAM_PARTICLES = 1800;
+    /** 与海报接近：粉最多、橙次之、绿最少 */
+    const COLOR_WEIGHT_PINK = 0.47;
+    const COLOR_WEIGHT_ORANGE = 0.37;
+    const MIC_THRESHOLD = 0.02;
+    let lastHoldEmitAt = 0;
+    let suppressEmitUntil = 0;
+    let micStream = null;
+    let micAudioCtx = null;
+    let micAnalyser = null;
+    let micDataArray = null;
+    let micReady = false;
+    let micDenied = false;
+    let micBooting = false;
+    let micLevel = 0;
+    let micErrorText = "";
+    /** 与 index.html 同目录的默认背景图 */
+    const DEFAULT_BG_FILE = "BG.png";
+    /** 打开页面时自动尝试加载的默认字体 */
+    const DEFAULT_FONT_FILE = "gulugulu-Regular.ttf";
+    /** 内嵌字体，避免 file:// 场景下字体请求失败 */
+    const DEFAULT_FONT_DATA_URL = "data:font/ttf;base64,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";
+    /** 用户上传照片的 blob: URL；null 表示显示默认 BG.png */
+    let userPhotoBlobUrl = null;
+    /** 当前是否有成功加载的图片层（默认图或上传图） */
+    let photoSlotActive = false;
+
+    function easeOutCubic(x) {
+      return 1 - pow(1 - constrain(x, 0, 1), 3);
+    }
+
+    function applyHiDpiCanvas() {
+      const dpr = window.devicePixelRatio || 1;
+      pixelDensity(constrain(dpr, 1, MAX_PIXEL_DENSITY));
+    }
+
+    function isPointerOverUi(px, py) {
+      return false;
+    }
+
+    function hexToRgb(hex) {
+      const n = hex.replace("#", "");
+      const r = parseInt(n.slice(0, 2), 16);
+      const g = parseInt(n.slice(2, 4), 16);
+      const b = parseInt(n.slice(4, 6), 16);
+      return [r, g, b];
+    }
+
+    const BUBBLE_RGB_ORANGE = hexToRgb("#fca710");
+    const BUBBLE_RGB_PINK = hexToRgb("#f575fc");
+    const BUBBLE_RGB_GREEN = hexToRgb("#507e58");
+
+    function randomLetter() {
+      const alphabet = DEFAULT_ALPHABET;
+      return alphabet.charAt(floor(random(alphabet.length)));
+    }
+
+    function randomBubbleRgb() {
+      const t = random(1);
+      if (t < COLOR_WEIGHT_PINK) {
+        return BUBBLE_RGB_PINK.slice();
+      }
+      if (t < COLOR_WEIGHT_PINK + COLOR_WEIGHT_ORANGE) {
+        return BUBBLE_RGB_ORANGE.slice();
+      }
+      return BUBBLE_RGB_GREEN.slice();
+    }
+
+    function getLetterSizePx() {
+      return DEFAULT_SIZE_MAX;
+    }
+
+    /** 在「约 22%×上限 ～ 上限」之间随机，大小落差更明显 */
+    function randomLetterSizePx() {
+      const maxPx = getLetterSizePx();
+      const minPx = max(16, maxPx * 0.22);
+      return random(minPx, maxPx);
+    }
+
+    function applyFontFile(file) {
+      if (!file) {
+        return;
+      }
+      const nextUrl = URL.createObjectURL(file);
+      loadFont(
+        nextUrl,
+        (f) => {
+          if (fontObjectUrl) {
+            URL.revokeObjectURL(fontObjectUrl);
+          }
+          fontObjectUrl = nextUrl;
+          customFont = f;
+        },
+        () => {
+          URL.revokeObjectURL(nextUrl);
+          alert("字体加载失败，请尝试 TTF、OTF 或 WOFF。");
+        }
+      );
+    }
+
+    function loadDefaultFont(silent = true) {
+      loadFont(
+        DEFAULT_FONT_DATA_URL,
+        (f) => {
+          customFont = f;
+        },
+        () => {
+          // 内嵌数据异常时，再回退尝试同目录字体文件
+          loadFont(
+            DEFAULT_FONT_FILE,
+            (f2) => {
+              customFont = f2;
+            },
+            () => {
+              customFont = null;
+              textFont("Georgia");
+              if (!silent) {
+                alert(`默认字体加载失败：${DEFAULT_FONT_FILE}`);
+              }
+            }
+          );
+        }
+      );
+    }
+
+    function resetToDefaultFont() {
+      if (fontObjectUrl) {
+        URL.revokeObjectURL(fontObjectUrl);
+        fontObjectUrl = null;
+      }
+      loadDefaultFont(false);
+    }
+
+    /**
+     * p5 全局模式会把键盘事件挂在 window/document 上，数字键常被抢走。
+     * 必须在「控件自身」冒泡阶段截断，事件才不会传到 p5。（仅在 document 上 stopPropagation 往往不够）
+     */
+    function shieldUiControlsFromGlobalKeyHandlers(rootEl) {
+      if (!rootEl) {
+        return;
+      }
+      const trapToBlockP5OnWindow = (e) => {
+        e.stopPropagation();
+      };
+      rootEl.querySelectorAll("input, textarea, select, button").forEach((el) => {
+        if (el.dataset.p5KeyTrap === "1") {
+          return;
+        }
+        el.dataset.p5KeyTrap = "1";
+        el.addEventListener("keydown", trapToBlockP5OnWindow, false);
+        el.addEventListener("keyup", trapToBlockP5OnWindow, false);
+        el.addEventListener("keypress", trapToBlockP5OnWindow, false);
+      });
+    }
+
+    function updateMicStatusLabel() {
+      return;
+    }
+
+    async function ensureMicEnabled() {
+      if (micReady || micBooting) {
+        return;
+      }
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        micDenied = true;
+        micErrorText = "浏览器不支持麦克风接口";
+        updateMicStatusLabel();
+        return;
+      }
+      if (!window.isSecureContext) {
+        micDenied = true;
+        micErrorText = "请用 localhost/https 打开页面";
+        updateMicStatusLabel();
+        return;
+      }
+      micBooting = true;
+      micDenied = false;
+      micErrorText = "";
+      updateMicStatusLabel();
+      try {
+        micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        micAudioCtx = new AudioCtx();
+        if (micAudioCtx.state === "suspended") {
+          await micAudioCtx.resume();
+        }
+        const source = micAudioCtx.createMediaStreamSource(micStream);
+        micAnalyser = micAudioCtx.createAnalyser();
+        micAnalyser.fftSize = 1024;
+        micDataArray = new Uint8Array(micAnalyser.fftSize);
+        source.connect(micAnalyser);
+        micReady = true;
+        micDenied = false;
+      } catch (err) {
+        micReady = false;
+        micDenied = true;
+        const reason = err && err.name ? err.name : "权限失败";
+        micErrorText = `麦克风不可用: ${reason}`;
+      } finally {
+        micBooting = false;
+        updateMicStatusLabel();
+      }
+    }
+
+    function setup() {
+      createCanvas(windowWidth, windowHeight);
+      if (canvas && canvas.elt) {
+        canvas.elt.tabIndex = -1;
+      }
+      applyHiDpiCanvas();
+      textAlign(CENTER, CENTER);
+      noStroke();
+      textFont("Georgia");
+      loadDefaultFont(true);
+      const photoSlot = document.getElementById("photo-slot");
+      const spawnPhotoEl = document.getElementById("spawn-photo");
+
+      function bindSpawnPhotoHandlers() {
+        spawnPhotoEl.onload = () => {
+          photoSlotActive = true;
+          syncPhotoSlot(getSpawnRegion());
+        };
+        spawnPhotoEl.onerror = () => {
+          photoSlotActive = false;
+          photoSlot.style.display = "none";
+          if (userPhotoBlobUrl) {
+            URL.revokeObjectURL(userPhotoBlobUrl);
+            userPhotoBlobUrl = null;
+          }
+          spawnPhotoEl.removeAttribute("src");
+        };
+      }
+      bindSpawnPhotoHandlers();
+
+      spawnPhotoEl.src = DEFAULT_BG_FILE;
+      photoSlot.style.display = "block";
+      ensureMicEnabled();
+    }
+
+    function draw() {
+      clear();
+      const region = getSpawnRegion();
+      syncPhotoSlot(region);
+      drawMarginsAndRegion(region);
+      if (micReady && micAnalyser && micDataArray) {
+        micAnalyser.getByteTimeDomainData(micDataArray);
+        let sumSq = 0;
+        for (let i = 0; i < micDataArray.length; i++) {
+          const v = (micDataArray[i] - 128) / 128;
+          sumSq += v * v;
+        }
+        const rms = sqrt(sumSq / micDataArray.length);
+        micLevel = lerp(micLevel, rms, 0.22);
+      }
+      updateMicStatusLabel();
+
+      if (
+        mouseIsPressed &&
+        pointInSpawnRegion(mouseX, mouseY) &&
+        micReady &&
+        micLevel >= MIC_THRESHOLD &&
+        millis() > suppressEmitUntil &&
+        millis() - lastHoldEmitAt >= HOLD_EMIT_INTERVAL
+      ) {
+        emitBurst(mouseX, mouseY, 3);
+        lastHoldEmitAt = millis();
+      }
+
+      for (let i = foamParticles.length - 1; i >= 0; i--) {
+        const p = foamParticles[i];
+        p.update(deltaTime, region);
+        p.display();
+        if (p.isDead()) {
+          foamParticles.splice(i, 1);
+        }
+      }
+
+      for (let i = bubbles.length - 1; i >= 0; i--) {
+        const bubble = bubbles[i];
+        bubble.update(deltaTime, region);
+        if (bubble.isDead()) {
+          bubbles.splice(i, 1);
+        }
+      }
+
+      for (let i = 0; i < bubbles.length; i++) {
+        bubbles[i].display();
+      }
+    }
+
+    function clampSpawnPointIntoRegion(px, py, region) {
+      const pad = max(12, min(region.w, region.h) * 0.035);
+      return {
+        x: constrain(px, region.x + pad, region.x + region.w - pad),
+        y: constrain(py, region.y + pad, region.y + region.h - pad)
+      };
+    }
+
+    function emitBurst(x, y, count) {
+      const region = getSpawnRegion();
+      for (let i = 0; i < count; i++) {
+        const txt = randomLetter();
+        const rgb = randomBubbleRgb();
+        const size = randomLetterSizePx();
+        const jittered = clampSpawnPointIntoRegion(
+          x + random(-10, 10),
+          y + random(-6, 6),
+          region
+        );
+
+        bubbles.push(new Bubble(
+          jittered.x,
+          jittered.y,
+          txt,
+          rgb,
+          size
+        ));
+      }
+
+      if (bubbles.length > MAX_BUBBLES) {
+        bubbles.splice(0, bubbles.length - MAX_BUBBLES);
+      }
+    }
+
+    function getSpawnRegion() {
+      return {
+        x: REGION_MARGIN,
+        y: REGION_MARGIN,
+        w: max(1, width - REGION_MARGIN * 2),
+        h: max(1, height - REGION_MARGIN * 2)
+      };
+    }
+
+    function pointInSpawnRegion(px, py) {
+      if (isPointerOverUi(px, py)) {
+        return false;
+      }
+      const region = getSpawnRegion();
+      return (
+        px >= region.x &&
+        px <= region.x + region.w &&
+        py >= region.y &&
+        py <= region.y + region.h
+      );
+    }
+
+    function syncPhotoSlot(region) {
+      const slot = document.getElementById("photo-slot");
+      if (!photoSlotActive) {
+        slot.style.display = "none";
+        return;
+      }
+      slot.style.display = "block";
+      slot.style.left = `${region.x}px`;
+      slot.style.top = `${region.y}px`;
+      slot.style.width = `${region.w}px`;
+      slot.style.height = `${region.h}px`;
+    }
+
+    function drawMarginsAndRegion(region) {
+      push();
+      noStroke();
+      if (!photoSlotActive) {
+        fill(228, 236, 252);
+      } else {
+        fill(247, 247, 247, 0);
+      }
+      rect(region.x, region.y, region.w, region.h);
+      pop();
+    }
+
+    function spawnFoamFromBubble(bubble, fromClick) {
+      const count = floor(map(bubble.baseSize, 16, 160, 10, 30, true));
+      for (let i = 0; i < count; i++) {
+        foamParticles.push(new FoamParticle(
+          bubble.pos.x + random(-6, 6),
+          bubble.pos.y + random(-6, 6),
+          bubble.rgb,
+          bubble.baseSize,
+          fromClick
+        ));
+      }
+      if (foamParticles.length > MAX_FOAM_PARTICLES) {
+        foamParticles.splice(0, foamParticles.length - MAX_FOAM_PARTICLES);
+      }
+    }
+
+    function mousePressed() {
+      if (isPointerOverUi(mouseX, mouseY)) {
+        return false;
+      }
+      ensureMicEnabled();
+
+      let popped = false;
+      for (let i = bubbles.length - 1; i >= 0; i--) {
+        if (bubbles[i].contains(mouseX, mouseY)) {
+          bubbles[i].triggerPop(true);
+          popped = true;
+          break;
+        }
+      }
+
+      if (popped) {
+        // 避免点击破裂动作触发按住连续生成。
+        suppressEmitUntil = millis() + 180;
+      }
+      return false;
+    }
+
+    function windowResized() {
+      resizeCanvas(windowWidth, windowHeight);
+      applyHiDpiCanvas();
+    }
+
+    class Bubble {
+      constructor(x, y, txt, rgb, letterSizePx) {
+        this.pos = createVector(x, y);
+        this.vel = createVector(random(-2.6, 2.6), random(-6.5, -2.2));
+        this.acc = createVector(0, -0.045);
+        this.alpha = 255;
+        this.text = txt;
+        this.rgb = rgb;
+        this.baseSize = letterSizePx;
+        this.noiseOffset = random(1000);
+
+        this.stage = "rise";
+        this.riseElapsed = 0;
+        this.riseDuration = random(2200, 3400);
+        this.hoverElapsed = 0;
+        this.hoverDuration = random(900, 1700);
+        this.isPopping = false;
+        this.popProgress = 0;
+        this.popDuration = random(360, 540);
+        this.scale = 1;
+        this.flashAlpha = 0;
+      }
+
+      getTextHalfBounds() {
+        push();
+        if (customFont) {
+          textFont(customFont);
+        } else {
+          textFont("Georgia");
+        }
+        textSize(this.baseSize * this.scale);
+        const w = textWidth(this.text);
+        const asc = textAscent();
+        const desc = textDescent();
+        pop();
+        const h = max(asc + desc, this.baseSize * this.scale * 0.8);
+        return {
+          halfW: max(8, w * 0.5),
+          halfH: max(8, h * 0.5)
+        };
+      }
+
+      constrainToRegion(region) {
+        const bounds = this.getTextHalfBounds();
+        const rawPadX = bounds.halfW;
+        const rawPadY = bounds.halfH;
+        const padX = min(rawPadX, region.w * 0.48);
+        const padY = min(rawPadY, region.h * 0.48);
+        let minX = region.x + padX;
+        let maxX = region.x + region.w - padX;
+        let minY = region.y + padY;
+        let maxY = region.y + region.h - padY;
+        if (minX >= maxX) {
+          const cx = region.x + region.w * 0.5;
+          minX = cx;
+          maxX = cx;
+        }
+        if (minY >= maxY) {
+          const cy = region.y + region.h * 0.5;
+          minY = cy;
+          maxY = cy;
+        }
+
+        let touchedBoundary = false;
+        if (this.pos.x < minX) {
+          this.pos.x = minX;
+          this.vel.x = 0;
+          touchedBoundary = true;
+        } else if (this.pos.x > maxX) {
+          this.pos.x = maxX;
+          this.vel.x = 0;
+          touchedBoundary = true;
+        }
+        if (this.pos.y < minY) {
+          this.pos.y = minY;
+          this.vel.y = 0;
+          touchedBoundary = true;
+        } else if (this.pos.y > maxY) {
+          this.pos.y = maxY;
+          this.vel.y = 0;
+          touchedBoundary = true;
+        }
+
+        if (touchedBoundary && !this.isPopping) {
+          this.triggerPop(false, true);
+        }
+      }
+
+      update(dt, region) {
+        const t = constrain(dt, 0, 40);
+
+        if (this.stage === "rise") {
+          this.vel.add(this.acc);
+          this.vel.x += map(noise(this.noiseOffset), 0, 1, -0.08, 0.08);
+          this.noiseOffset += 0.02;
+          this.pos.add(this.vel);
+          this.constrainToRegion(region);
+          this.riseElapsed += t;
+          const bornP = constrain(this.riseElapsed / 280, 0, 1);
+          this.alpha = lerp(80, 255, easeOutCubic(bornP));
+          if (this.riseElapsed >= this.riseDuration) {
+            this.stage = "hover";
+            this.hoverElapsed = 0;
+          }
+        } else if (this.stage === "hover") {
+          this.hoverElapsed += t;
+          this.vel.mult(0.9);
+          this.vel.x += map(noise(this.noiseOffset), 0, 1, -0.03, 0.03);
+          this.noiseOffset += 0.014;
+          this.pos.add(this.vel);
+          this.constrainToRegion(region);
+          this.alpha = lerp(this.alpha, 232, 0.08);
+          if (this.hoverElapsed >= this.hoverDuration) {
+            this.triggerPop(false);
+          }
+        } else {
+          this.popProgress += t / this.popDuration;
+          const p = constrain(this.popProgress, 0, 1);
+          if (p < 0.3) {
+            const s = p / 0.3;
+            this.scale = 1 + 0.24 * easeOutCubic(s);
+            this.alpha = lerp(232, 255, s);
+          } else {
+            const s = (p - 0.3) / 0.7;
+            this.scale = 1.24 + 0.42 * easeOutCubic(s);
+            this.alpha = lerp(255, 0, easeOutCubic(s));
+          }
+          this.pos.x += random(-0.8, 0.8);
+          this.pos.y += random(-0.55, -0.05);
+          this.constrainToRegion(region);
+        }
+
+        this.flashAlpha = max(0, this.flashAlpha - t * 0.8);
+      }
+
+      display() {
+        push();
+        if (customFont) {
+          textFont(customFont);
+        } else {
+          textFont("Georgia");
+        }
+        fill(this.rgb[0], this.rgb[1], this.rgb[2], this.alpha);
+        textSize(this.baseSize * this.scale);
+        text(this.text, this.pos.x, this.pos.y);
+        if (this.flashAlpha > 0) {
+          fill(255, 255, 255, this.flashAlpha);
+          text(this.text, this.pos.x, this.pos.y);
+        }
+        pop();
+      }
+
+      contains(px, py) {
+        const bounds = this.getTextHalfBounds();
+        return (
+          px >= this.pos.x - bounds.halfW &&
+          px <= this.pos.x + bounds.halfW &&
+          py >= this.pos.y - bounds.halfH &&
+          py <= this.pos.y + bounds.halfH
+        );
+      }
+
+      triggerPop(fromClick, fastPop = false) {
+        if (this.isPopping || this.stage === "bursting") {
+          return;
+        }
+        this.stage = "bursting";
+        this.isPopping = true;
+        this.popProgress = 0;
+        this.popDuration = fastPop ? 130 : (fromClick ? 220 : this.popDuration);
+        this.flashAlpha = fromClick ? 140 : 92;
+        spawnFoamFromBubble(this, fromClick);
+      }
+
+      isDead() {
+        return this.stage === "bursting" && (this.popProgress >= 1 || this.alpha <= 0);
+      }
+    }
+
+    class FoamParticle {
+      constructor(x, y, rgb, size, fromClick) {
+        const speed = fromClick ? random(1.2, 3.3) : random(0.8, 2.6);
+        this.pos = createVector(x, y);
+        this.vel = p5.Vector.random2D().mult(speed);
+        this.radius = random(1.3, 3.8) * map(size, 16, 160, 0.8, 1.5, true);
+        this.maxLife = random(340, 760);
+        this.life = this.maxLife;
+        this.rgb = [
+          constrain(rgb[0] + random(-18, 26), 0, 255),
+          constrain(rgb[1] + random(-18, 26), 0, 255),
+          constrain(rgb[2] + random(-18, 26), 0, 255)
+        ];
+        this.isRing = random() < 0.48;
+      }
+
+      update(dt, region) {
+        const t = constrain(dt, 0, 40);
+        this.life -= t;
+        this.vel.mult(0.982);
+        this.vel.y += 0.012;
+        this.pos.add(this.vel);
+
+        const margin = this.radius * 1.2;
+        const minX = region.x + margin;
+        const maxX = region.x + region.w - margin;
+        const minY = region.y + margin;
+        const maxY = region.y + region.h - margin;
+
+        if (this.pos.x < minX) {
+          this.pos.x = minX;
+          this.vel.x = 0;
+        } else if (this.pos.x > maxX) {
+          this.pos.x = maxX;
+          this.vel.x = 0;
+        }
+        if (this.pos.y < minY) {
+          this.pos.y = minY;
+          this.vel.y = 0;
+        } else if (this.pos.y > maxY) {
+          this.pos.y = maxY;
+          this.vel.y = 0;
+        }
+      }
+
+      display() {
+        const p = constrain(1 - this.life / this.maxLife, 0, 1);
+        const alpha = 255 * (1 - easeOutCubic(p));
+        const radiusNow = this.radius * (1 + p * 0.38);
+        push();
+        if (this.isRing) {
+          noFill();
+          stroke(this.rgb[0], this.rgb[1], this.rgb[2], alpha * 0.85);
+          strokeWeight(max(0.8, 1.8 * (1 - p)));
+          circle(this.pos.x, this.pos.y, radiusNow * 2);
+        } else {
+          noStroke();
+          fill(this.rgb[0], this.rgb[1], this.rgb[2], alpha);
+          circle(this.pos.x, this.pos.y, radiusNow * 1.8);
+        }
+        pop();
+      }
+
+      isDead() {
+        return this.life <= 0;
+      }
+    }
+  </script>
+</body>
+</html>
